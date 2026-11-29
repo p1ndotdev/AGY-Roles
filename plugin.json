@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-roles",
   "displayName": "agy-roles",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Hybrid Native + API model role routing (main, smart, fast, plan, commit, advisor) with 0-token popup Terminal UI, delegation frequency modes, and PostInvocation advisor review for Antigravity.",
   "license": "MIT",
   "author": {

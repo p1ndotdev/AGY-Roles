@@ -15,7 +15,7 @@ import {
 
 const SERVER_INFO = {
   name: "agy-roles",
-  version: "0.6.1",
+  version: "0.6.2",
 };
 
 const TOOLS = [

@@ -30,6 +30,7 @@ const ANSI = {
   bold: "\x1b[1m",
   dim: "\x1b[2m",
   cyan: "\x1b[36m",
+  blue: "\x1b[94m",
   green: "\x1b[32m",
   yellow: "\x1b[33m",
   magenta: "\x1b[35m",
@@ -288,17 +289,23 @@ function renderTable(state) {
     const isRow = i === rowIdx;
 
     const pointer = isRow ? `${ANSI.cyan}▸${ANSI.reset}` : " ";
-    const roleText = isRow ? `${ANSI.bold}${ANSI.cyan}${pad(role, 9)}${ANSI.reset}` : pad(role, 9);
+    const roleText = isRow
+      ? `${ANSI.bold}${ANSI.cyan}${pad(role, 9)}${ANSI.reset}`
+      : role === "main"
+        ? `${ANSI.bold}${ANSI.blue}${pad(role, 9)}${ANSI.reset}`
+        : pad(role, 9);
 
     const modelRaw = pad(choice.label, 34);
     const modelTag =
-      choice.kind === "native"
-        ? ANSI.green
-        : choice.kind === "external"
-          ? ANSI.magenta
-          : choice.kind === "unset"
-            ? ANSI.dim
-            : "";
+      role === "main"
+        ? `${ANSI.bold}${ANSI.blue}`
+        : choice.kind === "native"
+          ? ANSI.green
+          : choice.kind === "external"
+            ? ANSI.magenta
+            : choice.kind === "unset"
+              ? ANSI.dim
+              : "";
 
     const modelCell =
       isRow && colIdx === 0
@@ -332,8 +339,9 @@ function renderTable(state) {
   const activeRole = ROLE_NAMES[rowIdx];
   const activeChoice = rows[activeRole].choices[rows[activeRole].choiceIdx];
   lines.push("");
+  const activeType = activeRole === "main" ? "Primary session (agy native)" : activeChoice.group;
   lines.push(`  ${ANSI.dim}Role:${ANSI.reset} ${ROLE_DEFS[activeRole].description}`);
-  lines.push(`  ${ANSI.dim}Type:${ANSI.reset} ${activeChoice.group}  |  ${ANSI.dim}Prompt modes:${ANSI.reset} default / agy / custom`);
+  lines.push(`  ${ANSI.dim}Type:${ANSI.reset} ${activeType}  |  ${ANSI.dim}Prompt modes:${ANSI.reset} default / agy / custom`);
   lines.push("");
   lines.push(
     `  ${ANSI.dim}↑/↓ Move  ←/→ Cycle  Tab Model/Think/Prompt  Space List  P Edit custom  G Global  R Reset${ANSI.reset}`
