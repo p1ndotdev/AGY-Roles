@@ -279,7 +279,7 @@ export function extractLatestTurnDelta(transcriptPath, { maxChars = 7500 } = {})
     briefParts.push(`## Primary agent final response\n${clip(assistantResponse, 3500)}`);
   }
 
-  let brief = briefParts.join("\n\n");
+  let brief = redactSecrets(briefParts.join("\n\n"));
   if (brief.length > maxChars) brief = brief.slice(0, maxChars) + "\n... [truncated]";
 
   return {

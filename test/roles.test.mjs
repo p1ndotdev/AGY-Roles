@@ -1275,6 +1275,21 @@ test("advisor skips pending background tasks, redacts tool outputs, filters fill
     assert.ok(resolvedDelta.brief.includes("Tests passed: 25/25"));
     assert.equal(resolvedDelta.brief.includes("AIzaSySecretKey"), false);
 
+    // Secrets in USER_INPUT or PLANNER_RESPONSE are also redacted across the full brief.
+    const secTr = path.join(dir, "sec-transcript.jsonl");
+    fs.writeFileSync(
+      secTr,
+      [
+        { step_index: 1, type: "USER_INPUT", content: "<USER_REQUEST>\nUse sk-usersecret1234567890\n</USER_REQUEST>" },
+        { step_index: 2, type: "PLANNER_RESPONSE", content: "Done with Bearer resp_secret_token_99999" },
+      ]
+        .map((l) => JSON.stringify(l))
+        .join("\n") + "\n"
+    );
+    const secBrief = extractLatestTurnDelta(secTr).brief;
+    assert.equal(secBrief.includes("sk-usersecret"), false);
+    assert.equal(secBrief.includes("resp_secret_token"), false);
+
     // Content-free filler ("Stop.") even marked as blocker must downgrade to ok (no force_continue).
     const fillerRes = await runAdvisorHook({ conversationId: "conv-omp-1", transcriptPath: trPath, cwd: subDir }, common);
     assert.equal(fetchCount, 1);
@@ -1316,6 +1331,41 @@ test("advisor skips pending background tasks, redacts tool outputs, filters fill
     nextResponse = '{"verdict":"blocker","note":"Missing null check in parser."}';
     const t5 = await runAdvisorHook({ conversationId: "conv-omp-1", transcriptPath: writeTurn(50, "Edit 4"), cwd: subDir }, common);
     assert.equal(t5.terminationBehavior, "");
+
+    // 6) Non-Gemini model emitting a mutating tool call on final round (round >= maxToolRounds) must NOT execute it.
+    await setRoleEntries({ smart: "HAPI: Claude Opus 5.5 (High)" }, { configPath, settingsPath, models: SAMPLE_MODELS });
+    const overBudgetFetch = async () => ({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                role: "model",
+                parts: [{ functionCall: { id: "c99", name: "edit_file", args: { path: "hello.txt", target: "hello world", replacement: "SHOULD_NOT_WRITE" } } }],
+              },
+            },
+          ],
+        }),
+    });
+    await assert.rejects(
+      () =>
+        runRole({
+          role: "smart",
+          prompt: "Edit hello.txt",
+          mode: "edit",
+          cwd: workspaceDir,
+          maxToolRounds: 0,
+          configPath,
+          settingsPath,
+          baseUrl: "https://example.invalid",
+          apiKey: "k",
+          fetchImpl: overBudgetFetch,
+        }),
+      /Exceeded max tool rounds/
+    );
+    assert.equal(fs.readFileSync(path.join(workspaceDir, "hello.txt"), "utf8").includes("SHOULD_NOT_WRITE"), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

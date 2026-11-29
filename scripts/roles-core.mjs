@@ -1063,6 +1063,10 @@ async function runDirectAgentLoop({
         };
       }
 
+      if (round >= maxToolRounds) {
+        throw new Error(`Exceeded max tool rounds (${maxToolRounds}) without final response.`);
+      }
+
       const allReadOnly = fnCalls.length > 1 && fnCalls.every((c) => !MUTATING_TOOLS.has(c.name));
       let results;
       if (allReadOnly) {
