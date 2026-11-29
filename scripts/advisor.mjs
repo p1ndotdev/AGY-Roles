@@ -12,11 +12,72 @@ import {
   runRole,
   safeWriteFile,
 } from "./roles-core.mjs";
+import { loadWatchdogFiles } from "./context-loader.mjs";
 
 export const ADVISOR_MODES = ["off", "edits", "always"];
 export const ADVISOR_SEVERITIES = ["nit", "concern", "blocker"];
 
 const SEVERITY_RANK = { ok: 0, nit: 1, concern: 2, blocker: 3 };
+
+// Content-free filler phrases that should never interrupt the primary agent (adapted from oh-my-pi emission-guard).
+const CONTENT_FREE_PHRASES = new Set([
+  "stop",
+  "stop here",
+  "stop now",
+  "halt",
+  "abort",
+  "done",
+  "task done",
+  "task complete",
+  "complete",
+  "finished",
+  "ok",
+  "okay",
+  "ok done",
+  "no issue",
+  "no issues",
+  "no issue continue",
+  "no concerns",
+  "no concern",
+  "nothing to add",
+  "nothing to flag",
+  "nothing to report",
+  "no notes",
+  "no further input",
+  "no further input needed",
+  "no further advice",
+  "lgtm",
+  "looks good",
+  "all good",
+  "agent is on track",
+  "agent on track",
+  "on track",
+  "continue",
+  "carry on",
+]);
+
+export function normalizeAdvisorNote(note) {
+  return String(note || "")
+    .toLowerCase()
+    .normalize("NFKC")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+export function isContentFreeAdvisorNote(note) {
+  const norm = normalizeAdvisorNote(note);
+  return !norm || CONTENT_FREE_PHRASES.has(norm);
+}
+
+export function redactSecrets(text) {
+  return String(text || "")
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]")
+    .replace(/\bsk-[0-9A-Za-z_-]{16,}\b/g, "[REDACTED]")
+    .replace(/\bgh[pousr]_[0-9A-Za-z_]{20,}\b/g, "[REDACTED]")
+    .replace(/\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g, "[REDACTED]")
+    .replace(/(\bBearer\s+)[A-Za-z0-9._-]{16,}/gi, "$1[REDACTED]")
+    .replace(/((?:api[_-]?key|auth[_-]?token|access[_-]?token|secret|password)\s*[:=]\s*["']?)([^\s"',;}{]{8,})/gi, "$1[REDACTED]");
+}
 // shortcut: excludes run_command/run_checks so read-only shell checks don't trigger edits mode; shell-based file edits require advisorMode="always"
 const EDITING_TOOLS = new Set([
   "edit_file",
@@ -137,9 +198,23 @@ export function extractLatestTurnDelta(transcriptPath, { maxChars = 7500 } = {})
   const userStepIndex = slice[0]?.step_index ?? startIdx;
   const userText = stripUserRequestTags(slice[0]?.content || "");
   const toolSummaries = [];
+  const toolOutputs = [];
+  const pendingTasks = new Set();
   let hadEdits = false;
   let assistantResponse = "";
   let lastPlannerHadToolCalls = false;
+
+  const formatToolExcerpt = (rawContent) => {
+    const cleaned = String(rawContent || "")
+      .replace(/^(?:Created At|Completed At):[^\r\n]*\r?\n?/gim, "")
+      .replace(/\r\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+    if (!cleaned) return "";
+    const safe = redactSecrets(cleaned);
+    if (safe.length <= 320) return safe;
+    return `${safe.slice(0, 220)}\n... [elided] ...\n${safe.slice(-80)}`;
+  };
 
   for (let i = 1; i < slice.length; i++) {
     const item = slice[i];
@@ -154,6 +229,21 @@ export function extractLatestTurnDelta(transcriptPath, { maxChars = 7500 } = {})
       }
       if (typeof item.content === "string" && item.content.trim()) {
         assistantResponse = item.content.trim();
+      }
+    } else if (item?.type === "GENERIC" && typeof item.content === "string") {
+      const bgMatch = item.content.match(/Tool is running as a background task with task id:\s*(\S+)/i);
+      if (bgMatch) {
+        pendingTasks.add(bgMatch[1]);
+      } else {
+        const excerpt = formatToolExcerpt(item.content);
+        if (excerpt) toolOutputs.push(excerpt);
+      }
+    } else if (item?.type === "SYSTEM_MESSAGE" && typeof item.content === "string") {
+      for (const m of item.content.matchAll(/Task id\s+"([^"]+)"\s+finished/gi)) {
+        pendingTasks.delete(m[1]);
+      }
+      for (const m of item.content.matchAll(/\bsender=(\S+)/gi)) {
+        if (/finished with result/i.test(item.content)) pendingTasks.delete(m[1]);
       }
     }
   }
@@ -171,6 +261,20 @@ export function extractLatestTurnDelta(transcriptPath, { maxChars = 7500 } = {})
   if (toolSummaries.length > 0) {
     briefParts.push(`## Tool calls (${toolSummaries.length})\n- ${toolSummaries.slice(-25).join("\n- ")}`);
   }
+  if (toolOutputs.length > 0) {
+    let outChars = 0;
+    const picked = [];
+    for (const ex of toolOutputs.slice(-8)) {
+      if (outChars + ex.length > 2200) break;
+      picked.push(ex);
+      outChars += ex.length;
+    }
+    if (picked.length > 0) {
+      briefParts.push(
+        `## Tool outputs (excerpts, elided parts are unknown)\n${picked.map((x, idx) => `[${idx + 1}] ${x}`).join("\n\n")}`
+      );
+    }
+  }
   if (assistantResponse) {
     briefParts.push(`## Primary agent final response\n${clip(assistantResponse, 3500)}`);
   }
@@ -182,7 +286,9 @@ export function extractLatestTurnDelta(transcriptPath, { maxChars = 7500 } = {})
     userStepIndex,
     userText,
     toolCalls: toolSummaries,
+    toolOutputs,
     hadEdits,
+    hasPendingBackgroundTask: pendingTasks.size > 0,
     assistantResponse,
     lastPlannerHadToolCalls,
     brief,
@@ -235,35 +341,77 @@ function getSeenAdvisorPath(configPath) {
   return path.join(path.dirname(configPath), "seen-advisor.json");
 }
 
+function normalizeSeenRec(raw) {
+  const rec = raw && typeof raw === "object" ? raw : {};
+  const noteRanks = rec.noteRanks && typeof rec.noteRanks === "object" ? { ...rec.noteRanks } : {};
+  if (Array.isArray(rec.notes)) {
+    for (const fp of rec.notes) {
+      if (fp && !noteRanks[fp]) noteRanks[fp] = 2;
+    }
+  }
+  return {
+    turns: Array.isArray(rec.turns) ? rec.turns : [],
+    noteRanks,
+    turnCount: typeof rec.turnCount === "number" && Number.isFinite(rec.turnCount) ? rec.turnCount : 0,
+    lastInterruptTurn:
+      typeof rec.lastInterruptTurn === "number" && Number.isFinite(rec.lastInterruptTurn)
+        ? rec.lastInterruptTurn
+        : null,
+  };
+}
+
 function markAndCheckTurnReviewed(configPath, conversationId, turnKey) {
-  if (!conversationId || turnKey === undefined || turnKey === null) return false;
+  if (!conversationId || turnKey === undefined || turnKey === null) {
+    return { alreadyReviewed: false, turnCount: 0, lastInterruptTurn: null };
+  }
   const p = getSeenAdvisorPath(configPath);
   const map = readJsonSafe(p, {});
-  const rec = map[conversationId] && typeof map[conversationId] === "object" ? map[conversationId] : { turns: [], notes: [] };
+  const rec = normalizeSeenRec(map[conversationId]);
   const key = String(turnKey);
-  if (rec.turns.includes(key)) return true;
+  if (rec.turns.includes(key)) {
+    return { alreadyReviewed: true, turnCount: rec.turnCount, lastInterruptTurn: rec.lastInterruptTurn };
+  }
   rec.turns = [...rec.turns.slice(-29), key];
+  rec.turnCount += 1;
   map[conversationId] = rec;
   const keys = Object.keys(map);
   if (keys.length > 40) {
     for (const k of keys.slice(0, keys.length - 40)) delete map[k];
   }
   safeWriteFile(p, JSON.stringify(map));
-  return false;
+  return { alreadyReviewed: false, turnCount: rec.turnCount, lastInterruptTurn: rec.lastInterruptTurn };
 }
 
-function isDuplicateNote(configPath, conversationId, note) {
+function checkAndRecordNoteSeverity(configPath, conversationId, note, verdict) {
   if (!conversationId || !note) return false;
-  const fp = crypto.createHash("sha256").update(note.toLowerCase().replace(/\s+/g, " ").trim()).digest("hex").slice(0, 16);
+  const norm = normalizeAdvisorNote(note);
+  if (!norm) return true;
+  const fp = crypto.createHash("sha256").update(norm).digest("hex").slice(0, 16);
+  const rank = SEVERITY_RANK[String(verdict || "ok").toLowerCase()] ?? 0;
   const p = getSeenAdvisorPath(configPath);
   const map = readJsonSafe(p, {});
-  const rec = map[conversationId] && typeof map[conversationId] === "object" ? map[conversationId] : { turns: [], notes: [] };
-  const list = Array.isArray(rec.notes) ? rec.notes : [];
-  if (list.includes(fp)) return true;
-  rec.notes = [...list.slice(-19), fp];
+  const rec = normalizeSeenRec(map[conversationId]);
+  const prevRank = Number(rec.noteRanks[fp]) || 0;
+  // Suppress equal-or-lower severity repeats; allow real escalations (nit -> concern -> blocker).
+  if (rank <= prevRank) return true;
+  rec.noteRanks[fp] = rank;
+  const fpKeys = Object.keys(rec.noteRanks);
+  if (fpKeys.length > 40) {
+    for (const k of fpKeys.slice(0, fpKeys.length - 40)) delete rec.noteRanks[k];
+  }
   map[conversationId] = rec;
   safeWriteFile(p, JSON.stringify(map));
   return false;
+}
+
+function recordAdvisorInterrupt(configPath, conversationId, turnCount) {
+  if (!conversationId) return;
+  const p = getSeenAdvisorPath(configPath);
+  const map = readJsonSafe(p, {});
+  const rec = normalizeSeenRec(map[conversationId]);
+  rec.lastInterruptTurn = turnCount;
+  map[conversationId] = rec;
+  safeWriteFile(p, JSON.stringify(map));
 }
 
 export async function runAdvisorHook(
@@ -281,6 +429,10 @@ export async function runAdvisorHook(
     const config = loadConfig(configPath);
     const advisorMode = config.options?.advisorMode || "off";
     const minSeverity = config.options?.advisorMinSeverity || "concern";
+    const immuneTurns =
+      typeof config.options?.advisorImmuneTurns === "number" && Number.isFinite(config.options.advisorImmuneTurns)
+        ? config.options.advisorImmuneTurns
+        : 3;
 
     if (advisorMode === "off") return {};
     if (event === "stop" && payload?.continuationActive) return {};
@@ -314,13 +466,20 @@ export async function runAdvisorHook(
     if (!delta.assistantResponse) {
       return {};
     }
+    // Skip yields where a background task launched in this turn hasn't reported finished yet
+    // (don't mark the turn reviewed so the real final answer gets reviewed once the task finishes).
+    if (delta.hasPendingBackgroundTask) {
+      appendAdvisorLog(configPath, { event, status: "skip", reason: "background_task_pending" });
+      return {};
+    }
     if (advisorMode === "edits" && !delta.hadEdits) {
       appendAdvisorLog(configPath, { event, status: "skip", reason: "no_edits_in_turn" });
       return {};
     }
 
     // Hard 1-review-per-user-turn loop guard so force_continue never triggers a second advisor call on the same turn.
-    if (markAndCheckTurnReviewed(configPath, payload?.conversationId, delta.userStepIndex)) {
+    const turnState = markAndCheckTurnReviewed(configPath, payload?.conversationId, delta.userStepIndex);
+    if (turnState.alreadyReviewed) {
       return {};
     }
 
@@ -331,6 +490,7 @@ export async function runAdvisorHook(
       return {};
     }
 
+    const watchdogText = loadWatchdogFiles(cwd, configPath);
     const lockPath = path.join(path.dirname(configPath), "advisor.running");
     let res;
     try {
@@ -350,19 +510,37 @@ export async function runAdvisorHook(
         apiKey,
         fetchImpl,
         inheritOverride: { inheritRules: false, inheritSkills: false },
+        extraSystemText: watchdogText,
       });
     } finally {
       fs.rmSync(lockPath, { force: true });
     }
 
     const parsed = parseAdvisorVerdict(res.response);
+    // Suppress content-free filler ("Stop.", "LGTM", "Done.") from ever interrupting the primary agent.
+    if (parsed.verdict !== "ok" && isContentFreeAdvisorNote(parsed.note)) {
+      parsed.verdict = "ok";
+    }
     const displayNote = parsed.note || (parsed.verdict === "ok" ? "OK — no issues spotted." : "");
-    const shouldInterrupt = Boolean(parsed.note && meetsSeverity(parsed.verdict, minSeverity)) &&
-      !isDuplicateNote(configPath, payload?.conversationId, parsed.note);
+
+    const meetsMin = Boolean(parsed.note && meetsSeverity(parsed.verdict, minSeverity));
+    const isDup = meetsMin ? checkAndRecordNoteSeverity(configPath, payload?.conversationId, parsed.note, parsed.verdict) : false;
+    const inCooldown =
+      meetsMin &&
+      !isDup &&
+      parsed.verdict !== "blocker" &&
+      immuneTurns > 0 &&
+      turnState.lastInterruptTurn !== null &&
+      turnState.turnCount - turnState.lastInterruptTurn <= immuneTurns;
+
+    const shouldInterrupt = meetsMin && !isDup && !inCooldown;
+    if (shouldInterrupt) {
+      recordAdvisorInterrupt(configPath, payload?.conversationId, turnState.turnCount);
+    }
 
     appendAdvisorLog(configPath, {
       event,
-      status: shouldInterrupt ? "interrupt" : "noted",
+      status: shouldInterrupt ? "interrupt" : inCooldown ? "cooldown" : isDup ? "deduped" : "noted",
       model: res.model,
       verdict: parsed.verdict,
       durationSec: Number((res.durationSeconds || 0).toFixed(2)),

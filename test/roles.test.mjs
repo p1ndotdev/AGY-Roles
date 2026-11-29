@@ -29,9 +29,12 @@ import {
 } from "../scripts/roles-core.mjs";
 import {
   extractLatestTurnDelta,
+  isContentFreeAdvisorNote,
   meetsSeverity,
+  normalizeAdvisorNote,
   parseAdvisorVerdict,
   readAdvisorLog,
+  redactSecrets,
   runAdvisorHook,
   runAdvisorStopHook,
 } from "../scripts/advisor.mjs";
@@ -45,6 +48,7 @@ import {
   hasCustomPrompt,
   loadInheritedRules,
   loadRolePrompt,
+  loadWatchdogFiles,
   parseSkillFrontmatter,
   resetPromptFile,
 } from "../scripts/context-loader.mjs";
@@ -1084,6 +1088,30 @@ test("bundled statusline shows advisor, context bar, auto-detects ponytail/cavem
   }
 });
 
+test("statusline CLI exits 0 even if stdin pipe stays open without EOF", async () => {
+  const child = spawn(process.execPath, [path.join(ROOT, "scripts", "statusline.js")], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, AGY_STATUSLINE_STDIN_TIMEOUT_MS: "150" },
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+  child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+  // Intentionally do NOT close child.stdin to simulate a stalled Windows pipe.
+  const code = await new Promise((resolve, reject) => {
+    const t = setTimeout(() => {
+      child.kill();
+      reject(new Error("statusline hung on open stdin"));
+    }, 3000);
+    child.on("exit", (c) => {
+      clearTimeout(t);
+      resolve(c);
+    });
+  });
+  assert.equal(code, 0, stderr);
+  assert.ok(stdout.includes("ADVISOR"));
+});
+
 test("runRole sends toolConfig NONE on Gemini final wrap-up round to prevent UNEXPECTED_TOOL_CALL", async () => {
   const { dir, configPath, settingsPath, workspaceDir } = makeTempEnv();
   try {
@@ -1142,6 +1170,152 @@ test("runRole sends toolConfig NONE on Gemini final wrap-up round to prevent UNE
     assert.ok(Array.isArray(bodies[1].tools) && bodies[1].tools.length > 0);
     assert.equal(bodies[1].toolConfig?.functionCallingConfig?.mode, "NONE");
     assert.equal(res.response, '{"verdict":"ok","note":"checked"}');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("advisor skips pending background tasks, redacts tool outputs, filters filler, enforces severity dedupe, immuneTurns, and WATCHDOG.md", async () => {
+  const { dir, configPath, settingsPath, workspaceDir } = makeTempEnv();
+  try {
+    await setRoleEntries(
+      { advisor: "gemini-4-hydrogen-high" },
+      { configPath, settingsPath, models: SAMPLE_MODELS }
+    );
+    const env = { ...process.env, AGY_ROLES_CONFIG: configPath, AGY_SETTINGS_PATH: settingsPath };
+    const runHook = (input) => {
+      const r = spawnSync(process.execPath, [path.join(ROOT, "scripts", "roles-hook.mjs"), "--pre-invocation"], {
+        input: JSON.stringify({ invocationNum: 0, lastUserInput: input }),
+        encoding: "utf8",
+        env,
+      });
+      assert.equal(r.status, 0, r.stderr);
+    };
+    runHook("/roles advisor always");
+    runHook("/roles advisor immune 2");
+    assert.equal(loadConfig(configPath).options.advisorImmuneTurns, 2);
+
+    // Emission guard & secret redaction helpers.
+    assert.equal(normalizeAdvisorNote("  *Stop!*  "), "stop");
+    assert.equal(isContentFreeAdvisorNote("No issue; continue."), true);
+    assert.equal(isContentFreeAdvisorNote("LGTM!"), true);
+    assert.equal(isContentFreeAdvisorNote("Missing await on file write loses data."), false);
+    const redacted = redactSecrets("api_key=AIzaSyA1234567890123456789012345 Bearer secret_tok_1234567890 sk-abcdefgh1234567890");
+    assert.equal(redacted.includes("AIzaSy"), false);
+    assert.equal(redacted.includes("secret_tok_"), false);
+    assert.equal(redacted.includes("sk-abcdefgh"), false);
+
+    // WATCHDOG.md discovery order: user -> repo ancestor -> nested cwd leaf.
+    const repoRoot = path.join(workspaceDir, "repo");
+    const subDir = path.join(repoRoot, "packages", "app");
+    fs.mkdirSync(path.join(repoRoot, ".git"), { recursive: true });
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.mkdirSync(path.join(subDir, ".agents", "rules"), { recursive: true });
+    fs.writeFileSync(path.join(path.dirname(configPath), "WATCHDOG.md"), "USER_WATCHDOG_RULE\n");
+    fs.writeFileSync(path.join(repoRoot, "WATCHDOG.md"), "ROOT_WATCHDOG_RULE\n");
+    fs.writeFileSync(path.join(subDir, "WATCHDOG.md"), "LEAF_WATCHDOG_RULE\n");
+    fs.writeFileSync(path.join(subDir, ".agents", "rules", "local.md"), "LOCAL_WORKSPACE_RULE\n");
+
+    const wd = loadWatchdogFiles(subDir, configPath, { homeDir: dir });
+    assert.ok(wd.indexOf("USER_WATCHDOG_RULE") < wd.indexOf("ROOT_WATCHDOG_RULE"));
+    assert.ok(wd.indexOf("ROOT_WATCHDOG_RULE") < wd.indexOf("LEAF_WATCHDOG_RULE"));
+
+    // 1) Pending background task -> skipped without burning the turn-reviewed guard; once finished -> reviewed!
+    const trPath = path.join(dir, "bg-transcript.jsonl");
+    const bgLines = [
+      { step_index: 10, type: "USER_INPUT", content: "<USER_REQUEST>\nClone repo\n</USER_REQUEST>" },
+      { step_index: 11, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "git clone ..." } }] },
+      {
+        step_index: 12,
+        type: "GENERIC",
+        status: "RUNNING",
+        content: "Created At: 2026-11-30\nTool is running as a background task with task id: conv-bg/task-12\nCloning...",
+      },
+      { step_index: 13, type: "PLANNER_RESPONSE", content: "Cloning in background..." },
+    ];
+    fs.writeFileSync(trPath, bgLines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+    assert.equal(extractLatestTurnDelta(trPath).hasPendingBackgroundTask, true);
+
+    let capturedSystem = "";
+    let nextResponse = '{"verdict":"blocker","note":"Stop."}';
+    let fetchCount = 0;
+    const fakeFetch = async (_url, opts) => {
+      fetchCount += 1;
+      const body = JSON.parse(opts.body);
+      capturedSystem = body.systemInstruction?.parts?.[0]?.text || "";
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ candidates: [{ content: { role: "model", parts: [{ text: nextResponse }] } }] }),
+      };
+    };
+
+    const common = { configPath, settingsPath, baseUrl: "https://example.invalid", apiKey: "k", fetchImpl: fakeFetch };
+    const skippedBg = await runAdvisorHook({ conversationId: "conv-omp-1", transcriptPath: trPath, cwd: subDir }, common);
+    assert.deepEqual(skippedBg, {});
+    assert.equal(fetchCount, 0);
+
+    // Background task finishes + tool output with secret -> now reviewed on the SAME userStepIndex (10)!
+    bgLines.push(
+      {
+        step_index: 14,
+        type: "SYSTEM_MESSAGE",
+        content: 'Task id "conv-bg/task-12" finished with result:\nCommand exited with code 0.',
+      },
+      {
+        step_index: 15,
+        type: "GENERIC",
+        content: "Created At: 2026-11-30\nTests passed: 25/25\napi_key=AIzaSySecretKey123456789012345",
+      },
+      { step_index: 16, type: "PLANNER_RESPONSE", content: "Cloned and checked." }
+    );
+    fs.writeFileSync(trPath, bgLines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+    const resolvedDelta = extractLatestTurnDelta(trPath);
+    assert.equal(resolvedDelta.hasPendingBackgroundTask, false);
+    assert.ok(resolvedDelta.brief.includes("Tests passed: 25/25"));
+    assert.equal(resolvedDelta.brief.includes("AIzaSySecretKey"), false);
+
+    // Content-free filler ("Stop.") even marked as blocker must downgrade to ok (no force_continue).
+    const fillerRes = await runAdvisorHook({ conversationId: "conv-omp-1", transcriptPath: trPath, cwd: subDir }, common);
+    assert.equal(fetchCount, 1);
+    assert.equal(fillerRes.terminationBehavior, "");
+    assert.ok(fillerRes.injectSteps[0].systemMessage.systemMessage.startsWith("advisor (ok · "));
+    assert.ok(capturedSystem.includes("LEAF_WATCHDOG_RULE"));
+    assert.ok(capturedSystem.includes("LOCAL_WORKSPACE_RULE"));
+
+    // 2) Turn 2: real concern interrupts (sets lastInterruptTurn).
+    const writeTurn = (stepIdx, text) => {
+      const p = path.join(dir, `t-${stepIdx}.jsonl`);
+      fs.writeFileSync(
+        p,
+        [
+          { step_index: stepIdx, type: "USER_INPUT", content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` },
+          { step_index: stepIdx + 1, type: "PLANNER_RESPONSE", content: "Done." },
+        ]
+          .map((l) => JSON.stringify(l))
+          .join("\n") + "\n"
+      );
+      return p;
+    };
+
+    nextResponse = '{"verdict":"concern","note":"Missing null check in parser."}';
+    const t2 = await runAdvisorHook({ conversationId: "conv-omp-1", transcriptPath: writeTurn(20, "Edit 1"), cwd: subDir }, common);
+    assert.equal(t2.terminationBehavior, "force_continue");
+
+    // 3) Turn 3 (within immuneTurns=2): different concern is downgraded to visible non-interrupting note (cooldown).
+    nextResponse = '{"verdict":"concern","note":"Different warning during cooldown."}';
+    const t3 = await runAdvisorHook({ conversationId: "conv-omp-1", transcriptPath: writeTurn(30, "Edit 2"), cwd: subDir }, common);
+    assert.equal(t3.terminationBehavior, "");
+
+    // 4) Turn 4 (still within immuneTurns=2): SAME note from Turn 2 escalated from concern -> blocker STILL interrupts!
+    nextResponse = '{"verdict":"blocker","note":"Missing null check in parser!"}';
+    const t4 = await runAdvisorHook({ conversationId: "conv-omp-1", transcriptPath: writeTurn(40, "Edit 3"), cwd: subDir }, common);
+    assert.equal(t4.terminationBehavior, "force_continue");
+
+    // 5) Turn 5: repeating that SAME blocker note is deduped (rank 3 <= 3 -> no interrupt).
+    nextResponse = '{"verdict":"blocker","note":"Missing null check in parser."}';
+    const t5 = await runAdvisorHook({ conversationId: "conv-omp-1", transcriptPath: writeTurn(50, "Edit 4"), cwd: subDir }, common);
+    assert.equal(t5.terminationBehavior, "");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

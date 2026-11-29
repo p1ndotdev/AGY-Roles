@@ -166,7 +166,7 @@ function formatHelpMarkdown() {
     "- `/roles models` — List Native OAuth tiers, external & built-in models",
     "- `/roles set <role> <model>[:effort][,<fallback>...]` — Set a role directly",
     "- `/roles delegation <off|balanced|eager|always>` — Set how often main delegates to other roles (alias: `/roles mode`)",
-    "- `/roles advisor <off|edits|always>` — Enable/configure PostInvocation reviewer (`min <nit|concern|blocker>`, `log` shows recent runs)",
+    "- `/roles advisor <off|edits|always>` — Enable/configure PostInvocation reviewer (`min <nit|concern|blocker>`, `immune <0-10>`, `log`)",
     "- `/roles statusline <on|off>` — Configure `agy` status line with Ponytail, Caveman, Advisor & context window bar",
     "- `/roles prompt [show|mode|edit|reset] [role|global]` — View, switch mode, edit, or reset custom system prompts",
     "- `/roles inherit <rules|skills> <on|off>` — Toggle inheriting user/plugin rules or skills",
@@ -388,9 +388,20 @@ async function handlePreInvocation(payload) {
         respondSystem(formatRolesMarkdown(cfg, currentModel));
         return;
       }
+      if (arg1 === "immune" || arg1 === "cooldown") {
+        const n = Number(tokens[2]);
+        if (!Number.isInteger(n) || n < 0 || n > 10) {
+          respondError("Usage: `/roles advisor immune <0-10>` (turns after an interrupt where concerns stay non-interrupting; blockers exempt)");
+          return;
+        }
+        const cfg = setConfigOptions({ advisorImmuneTurns: n });
+        const { currentModel } = getCustomModelMap();
+        respondSystem(formatRolesMarkdown(cfg, currentModel));
+        return;
+      }
       if (!ADVISOR_MODES.includes(arg1)) {
         respondError(
-          `Usage: \`/roles advisor <${ADVISOR_MODES.join("|")}>\`, \`/roles advisor min <${ADVISOR_SEVERITIES.join("|")}>\`, or \`/roles advisor log\``
+          `Usage: \`/roles advisor <${ADVISOR_MODES.join("|")}>\`, \`/roles advisor min <${ADVISOR_SEVERITIES.join("|")}>\`, \`/roles advisor immune <0-10>\`, or \`/roles advisor log\``
         );
         return;
       }

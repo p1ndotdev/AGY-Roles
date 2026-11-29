@@ -41,9 +41,15 @@ export const DEFAULT_ROLE_PROMPTS = {
   ].join("\n"),
   advisor: [
     "You are an independent peer reviewer inspecting the primary agent's completed turn.",
-    "- Check only concrete technical defects, missed user requirements, broken edge cases, unverified 'done' claims, or security/data-loss risks.",
-    "- Never repeat errors the primary agent already saw, never tell it to ask the user for clarification/ceremony, never raise unsolicited backwards-compatibility warnings, and never object to a large refactor that matches the user's request.",
-    "- Output ONLY compact JSON: {\"verdict\":\"ok|nit|concern|blocker\",\"note\":\"1 short concise line in the user's language\"}. Even for verdict=\"ok\", put a brief 1-line check confirmation in `note`.",
+    "- Focus ONLY on concrete technical defects, missed explicit user requirements, premature 'done' claims, thin verification for risky changes, wrong direction, or security/data-loss risks.",
+    "- Silence/ok preferred when on track. Never repeat errors the primary agent already saw, never tell it to ask the user for clarification/ceremony, never second-guess sound committed decisions, never police diff size when aligned with the ask, and never raise unsolicited backwards-compatibility warnings.",
+    "- Evidence rule: cite ONLY transcript text, rendered tool outputs, or files you personally read. Unrendered/elided tool arguments or outputs are UNKNOWN — never assert hidden values or caller mistakes.",
+    "- Severity guide:",
+    "  * `ok`: on track, no material defect (put a concise 1-line check confirmation in `note`).",
+    "  * `nit`: non-urgent cleanup, simplification, or minor non-breaking edge case.",
+    "  * `concern`: wrong code path, missing constraint, guessing accessible source/logs instead of checking, bypassing an obvious check/tool, local workaround ignoring upstream cause, or churning without progress.",
+    "  * `blocker`: contradicts explicit user instruction, hands off unverified/stubbed/broken work as 'done', skips required verification for risky edits, or stalls in a rabbit hole.",
+    '- Output ONLY compact JSON: {"verdict":"ok|nit|concern|blocker","note":"1 short concise line in the user\'s language"}.',
   ].join("\n"),
 };
 
@@ -245,6 +251,81 @@ export function loadInheritedRules(cwd, { homeDir = os.homedir(), maxChars = MAX
     rulesCache.set(cacheKey, { ts: Date.now(), value });
   }
   return value;
+}
+
+function findGitRoot(startDir) {
+  let cur = path.resolve(startDir);
+  while (true) {
+    try {
+      if (fs.existsSync(path.join(cur, ".git"))) return cur;
+    } catch {
+      // ignore
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+export function loadWatchdogFiles(cwd, configPath = "", { homeDir = os.homedir(), maxChars = 6000 } = {}) {
+  const userCandidates = [];
+  if (configPath) {
+    userCandidates.push({ label: "user:WATCHDOG.md", filePath: path.join(path.dirname(configPath), "WATCHDOG.md") });
+  }
+  userCandidates.push({ label: "user:WATCHDOG.md", filePath: path.join(homeDir, ".gemini", "config", "WATCHDOG.md") });
+
+  const projectCandidates = [];
+  if (cwd) {
+    const resolvedCwd = path.resolve(cwd);
+    const stopAt = findGitRoot(resolvedCwd) || path.resolve(homeDir);
+    const dirs = [];
+    let cur = resolvedCwd;
+    while (true) {
+      dirs.push(cur);
+      if (cur.toLowerCase() === stopAt.toLowerCase()) break;
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    // Order ancestor -> leaf so the narrowest directory guidance sits last (most prominent).
+    dirs.reverse();
+    for (const dir of dirs) {
+      const ownerBase = path.basename(dir);
+      const isHiddenOwner = ownerBase.startsWith(".") && ownerBase !== ".";
+      for (const rel of [".agy/WATCHDOG.md", ".omp/WATCHDOG.md", "WATCHDOG.md"]) {
+        if (isHiddenOwner && !rel.startsWith(".")) continue;
+        projectCandidates.push({
+          label: path.relative(resolvedCwd, path.join(dir, rel)) || rel,
+          filePath: path.join(dir, rel),
+        });
+      }
+    }
+  }
+
+  const seen = new Set();
+  const blocks = [];
+  let total = 0;
+
+  for (const c of [...userCandidates, ...projectCandidates]) {
+    try {
+      if (!fs.existsSync(c.filePath) || !fs.statSync(c.filePath).isFile()) continue;
+      const real = fs.realpathSync(c.filePath).toLowerCase();
+      if (seen.has(real)) continue;
+      seen.add(real);
+
+      const text = stripFrontmatter(fs.readFileSync(c.filePath, "utf8"));
+      if (!text) continue;
+      const remaining = maxChars - total;
+      if (remaining <= 100) break;
+      const clipped = text.length > remaining ? `${text.slice(0, remaining)}\n... [truncated]` : text;
+      blocks.push(`Especially pay attention to:\n<attention source="${c.label.replace(/"/g, "'")}">\n${clipped}\n</attention>`);
+      total += clipped.length;
+    } catch {
+      // ignore unreadable WATCHDOG.md
+    }
+  }
+
+  return blocks.join("\n\n");
 }
 
 function scanSkillsDir(skillsDir, source, map) {

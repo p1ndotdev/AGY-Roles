@@ -12,8 +12,8 @@ Zero runtime dependencies (Node.js 20+).
 - **0-token Popup Terminal UI** (`/roles`) to pick models, thinking levels, prompt modes (`default` / `agy` / `custom`), delegation frequency, advisor mode, and rule/skill inheritance.
 - **Live mid-session reload** via `PreInvocation` hook — role, thinking, prompt, delegation, and advisor changes take effect on the very next turn without restarting `agy` (only switching `main` mid-session uses `/model`).
 - **Rule & Skill inheritance** — workers inherit enabled global/plugin/workspace rules and can load any discovered skill on demand via the sandboxed `read_skill` tool.
-- **Independent Advisor** (`PostInvocation` hook) — reviews completed turns read-only, prints a concise `advisor (<verdict> · <model>): ...` line underneath, and triggers `force_continue` on `concern`/`blocker` findings with per-turn loop guard, dedup, and `advisor.log`.
-- **Bundled Status Line** ([scripts/statusline.js](scripts/statusline.js)) — displays live `[ADVISOR:OFF|EDITS|ALWAYS·OK|REVIEWING]`, auto-detected `[PONYTAIL:*]` and `[CAVEMAN]`/`[ULTRACAVE]`/`[MEGACAVE]` badges, and a color-coded context window progress bar (`████░░░░░░ 42% (420k/1M)`). Enable in one command with `/roles statusline on`.
+- **Independent Advisor** (`PostInvocation` hook) — reviews completed turns read-only using redacted tool output excerpts, workspace rules (`AGENTS.md`, `GEMINI.md`, `.agents/rules/*.md`), and optional advisor-only `WATCHDOG.md` files (user + repo ancestor → `cwd`). Prints `advisor (<verdict> · <model>): ...`, triggers `force_continue` on `concern`/`blocker` findings, skips pending background tasks, suppresses content-free filler (`Stop.`, `LGTM`), supports severity-aware escalation dedupe (`nit → concern → blocker`), and enforces `immuneTurns` cooldown (`blocker` exempt).
+- **Bundled Status Line** ([scripts/statusline.js](scripts/statusline.js)) — displays live `[ADVISOR:OFF|EDITS|ALWAYS·OK|REVIEWING]`, auto-detected `[PONYTAIL:*]` and `[CAVEMAN]`/`[ULTRACAVE]`/`[MEGACAVE]` badges, and a right-aligned color-coded context window progress bar (`████░░░░░░ 42% (420k/1M)`), with async stdin timeout protection on Windows. Enable in one command with `/roles statusline on`.
 
 ## Install
 
@@ -30,6 +30,35 @@ agy plugin install .
 
 > **Windows note:** If `agy plugin install` hits an `Access is denied` rename error, copy the plugin directory directly to `~/.gemini/config/plugins/agy-roles` and run `agy plugin validate --strict ~/.gemini/config/plugins/agy-roles`.
 
+## Update
+
+Your saved role mappings, custom prompts, and logs in `~/.gemini/antigravity-cli/plugin_data/agy-roles/` are preserved when updating.
+
+From GitHub (macOS / Linux):
+
+```bash
+agy plugin uninstall agy-roles
+agy plugin install https://github.com/p1ndotdev/AGY-Roles
+```
+
+From a local checkout:
+
+```bash
+git pull
+agy plugin uninstall agy-roles
+agy plugin install .
+```
+
+On Windows (if `agy plugin install` hits `Access is denied`, sync directly into the installed plugin folder):
+
+```powershell
+git pull
+Copy-Item -Recurse -Force .\scripts, .\skills, .\rules, .\assets, .\plugin.json, .\hooks.json, .\mcp_config.json "$env:USERPROFILE\.gemini\config\plugins\agy-roles\"
+agy plugin validate --strict "$env:USERPROFILE\.gemini\config\plugins\agy-roles"
+```
+
+> Restart `agy` after updating so hooks and the MCP server reload the new files.
+
 ## Usage (0 tokens)
 
 | Command | Action |
@@ -39,7 +68,7 @@ agy plugin install .
 | `/roles models` | List Native OAuth tiers, external API models, and built-in Gemini models |
 | `/roles set <role> <model>[:effort][,<fallback>...]` | Assign a role directly |
 | `/roles delegation <off\|balanced\|eager\|always>` | Set how proactively `main` delegates work (alias: `/roles mode`) |
-| `/roles advisor <off\|edits\|always>` | Toggle PostInvocation reviewer (`min <nit\|concern\|blocker>`, `log` for recent runs) |
+| `/roles advisor <off\|edits\|always>` | Toggle PostInvocation reviewer (`min <nit\|concern\|blocker>`, `immune <0-10>`, `log` for recent runs) |
 | `/roles statusline <on\|off>` | Enable/disable bundled status line (Ponytail, Caveman, Advisor & context bar) |
 | `/roles prompt [show\|mode\|edit\|reset] ...` | Switch `default`/`agy`/`custom` prompt mode or edit `$PLUGIN_DATA/prompts/<role\|global>.md` |
 | `/roles inherit <rules\|skills> <on\|off>` | Toggle inheriting global/plugin/workspace rules or skills |
@@ -55,7 +84,14 @@ agy plugin install .
 /roles set commit native:flash_lite
 /roles delegation eager
 /roles advisor edits
+/roles advisor immune 3
 ```
+
+### Advisor-only `WATCHDOG.md`
+
+Add review checklists visible **only** to `advisor` (never injected into `main`) in any of:
+- User level: `~/.gemini/antigravity-cli/plugin_data/agy-roles/WATCHDOG.md` or `~/.gemini/config/WATCHDOG.md`
+- Project level (walked ancestor → `cwd` up to git root): `WATCHDOG.md`, `.agy/WATCHDOG.md`, or `.omp/WATCHDOG.md`
 
 ## Development
 

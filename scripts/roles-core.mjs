@@ -219,6 +219,7 @@ export function emptyConfig() {
       delegation: "balanced",
       advisorMode: "off",
       advisorMinSeverity: "concern",
+      advisorImmuneTurns: 3,
     },
     roles,
   };
@@ -279,6 +280,9 @@ export function loadConfig(configPath = getConfigPath()) {
     if (ADVISOR_MODES.includes(am)) base.options.advisorMode = am;
     const as = String(raw.options.advisorMinSeverity || "").toLowerCase();
     if (ADVISOR_SEVERITIES.includes(as)) base.options.advisorMinSeverity = as;
+    if (typeof raw.options.advisorImmuneTurns === "number" && Number.isFinite(raw.options.advisorImmuneTurns)) {
+      base.options.advisorImmuneTurns = Math.max(0, Math.min(10, Math.trunc(raw.options.advisorImmuneTurns)));
+    }
   }
   const srcRoles = raw.roles && typeof raw.roles === "object" ? raw.roles : {};
   for (const r of ROLE_NAMES) {
@@ -298,6 +302,9 @@ export function saveConfig(config, configPath = getConfigPath()) {
     if (ADVISOR_MODES.includes(am)) out.options.advisorMode = am;
     const as = String(config.options.advisorMinSeverity || "").toLowerCase();
     if (ADVISOR_SEVERITIES.includes(as)) out.options.advisorMinSeverity = as;
+    if (typeof config.options.advisorImmuneTurns === "number" && Number.isFinite(config.options.advisorImmuneTurns)) {
+      out.options.advisorImmuneTurns = Math.max(0, Math.min(10, Math.trunc(config.options.advisorImmuneTurns)));
+    }
   }
   for (const r of ROLE_NAMES) {
     out.roles[r] = normalizeEntry(config?.roles?.[r]);
@@ -330,6 +337,13 @@ export function setConfigOptions(opts, { configPath = getConfigPath() } = {}) {
       throw new Error(`Invalid advisor severity "${opts.advisorMinSeverity}". Valid: ${ADVISOR_SEVERITIES.join(", ")}`);
     }
     cfg.options.advisorMinSeverity = as;
+  }
+  if (opts?.advisorImmuneTurns !== undefined) {
+    const n = Number(opts.advisorImmuneTurns);
+    if (!Number.isInteger(n) || n < 0 || n > 10) {
+      throw new Error(`Invalid advisorImmuneTurns "${opts.advisorImmuneTurns}". Valid: integer 0-10`);
+    }
+    cfg.options.advisorImmuneTurns = n;
   }
   return saveConfig(cfg, configPath);
 }
@@ -760,7 +774,7 @@ export function formatRolesMarkdown(config, currentSettingsModel = "", configPat
   const globalPromptTag = hasCustomPrompt(configPath, "global") ? "custom" : "none";
   lines.push("");
   lines.push(
-    `- Delegation: \`${opts.delegation || "balanced"}\` · Advisor: \`${opts.advisorMode || "off"}\` (min \`${opts.advisorMinSeverity || "concern"}\`) · Inherit rules: \`${opts.inheritRules ? "on" : "off"}\` · skills: \`${opts.inheritSkills ? "on" : "off"}\` · Global prompt: \`${globalPromptTag}\``
+    `- Delegation: \`${opts.delegation || "balanced"}\` · Advisor: \`${opts.advisorMode || "off"}\` (min \`${opts.advisorMinSeverity || "concern"}\`, immune \`${opts.advisorImmuneTurns ?? 3}\`) · Inherit rules: \`${opts.inheritRules ? "on" : "off"}\` · skills: \`${opts.inheritSkills ? "on" : "off"}\` · Global prompt: \`${globalPromptTag}\``
   );
   if (currentSettingsModel) {
     lines.push(`- \`settings.json\` default model: \`${currentSettingsModel}\``);
@@ -791,16 +805,26 @@ export function loadWorkspaceInstructions(cwd) {
   const sections = [];
   let total = 0;
   const maxTotal = 6000;
-  for (const name of ["AGENTS.md", "GEMINI.md"]) {
-    const p = path.join(cwd, name);
+  const candidates = ["AGENTS.md", "GEMINI.md"].map((name) => ({ label: name, filePath: path.join(cwd, name) }));
+  const wsRulesDir = path.join(cwd, ".agents", "rules");
+  if (fs.existsSync(wsRulesDir)) {
     try {
-      if (!fs.existsSync(p) || !fs.statSync(p).isFile()) continue;
-      const text = fs.readFileSync(p, "utf8").trim();
+      for (const f of fs.readdirSync(wsRulesDir).filter((n) => n.endsWith(".md")).sort()) {
+        candidates.push({ label: `.agents/rules/${f}`, filePath: path.join(wsRulesDir, f) });
+      }
+    } catch {
+      // ignore
+    }
+  }
+  for (const c of candidates) {
+    try {
+      if (!fs.existsSync(c.filePath) || !fs.statSync(c.filePath).isFile()) continue;
+      const text = fs.readFileSync(c.filePath, "utf8").trim();
       if (!text) continue;
       const remaining = maxTotal - total;
       if (remaining <= 0) break;
       const clipped = text.length > remaining ? `${text.slice(0, remaining)}\n... [truncated]` : text;
-      sections.push(`# Workspace ${name}\n${clipped}`);
+      sections.push(`# Workspace ${c.label}\n${clipped}`);
       total += clipped.length;
     } catch {
       // ignore unreadable workspace rule files
@@ -1084,6 +1108,7 @@ export async function runRole({
   timeoutSeconds = 120,
   maxToolRounds = 12,
   inheritOverride = null,
+  extraSystemText = "",
   configPath = getConfigPath(),
   settingsPath = getSettingsPath(),
   baseUrl = getEnv("GOOGLE_GEMINI_BASE_URL"),
@@ -1164,7 +1189,9 @@ export async function runRole({
   const skillMap = opts.inheritSkills ? discoverSkills(workDir) : new Map();
   const skillsCatalog = opts.inheritSkills ? formatSkillsCatalog(skillMap) : "";
 
-  const systemText = [promptInfo.text, modeNote, inheritedRules, skillsCatalog].filter(Boolean).join("\n\n");
+  const systemText = [promptInfo.text, modeNote, inheritedRules, skillsCatalog, extraSystemText]
+    .filter(Boolean)
+    .join("\n\n");
   const tools = getToolDeclarations(normalizedMode, { hasSkills: skillMap.size > 0 });
   const sessionsDir = getSessionsDir(configPath);
   const convId = conversationId || crypto.randomUUID();

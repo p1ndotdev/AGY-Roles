@@ -250,13 +250,40 @@ function runHook(rawInput, statePath = STATE_PATH) {
   return "{}";
 }
 
-function main() {
-  let raw = "";
-  try {
-    raw = fs.readFileSync(0, "utf8").trim();
-  } catch {
-    raw = "";
-  }
+function readStdinWithTimeout(timeoutMs = 1200) {
+  return new Promise((resolve) => {
+    if (process.stdin.isTTY) {
+      resolve("");
+      return;
+    }
+    let buf = "";
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      process.stdin.removeAllListeners("data");
+      process.stdin.removeAllListeners("end");
+      process.stdin.removeAllListeners("error");
+      process.stdin.pause();
+      process.stdin.destroy();
+      resolve(buf.trim());
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    timer.unref();
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => {
+      buf += chunk;
+    });
+    process.stdin.on("end", finish);
+    process.stdin.on("error", finish);
+    process.stdin.resume();
+  });
+}
+
+async function main() {
+  const timeoutMs = Number(process.env.AGY_STATUSLINE_STDIN_TIMEOUT_MS) || 1200;
+  const raw = await readStdinWithTimeout(timeoutMs);
 
   if (process.argv.includes("--hook")) {
     try {
@@ -276,7 +303,13 @@ function main() {
 }
 
 if (require.main === module) {
-  main();
+  main().catch(() => {
+    try {
+      process.stdout.write(renderStatusLine({}));
+    } catch {
+      // ignore
+    }
+  });
 }
 
 module.exports = {
