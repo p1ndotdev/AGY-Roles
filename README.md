@@ -32,32 +32,12 @@ agy plugin install .
 
 ## Update
 
-Your saved role mappings, custom prompts, and logs in `~/.gemini/antigravity-cli/plugin_data/agy-roles/` are preserved when updating.
-
-From GitHub (macOS / Linux):
+Close active `agy` sessions, then reinstall (your saved role mappings, custom prompts, and logs in `~/.gemini/antigravity-cli/plugin_data/agy-roles/` are preserved):
 
 ```bash
 agy plugin uninstall agy-roles
 agy plugin install https://github.com/p1ndotdev/AGY-Roles
 ```
-
-From a local checkout:
-
-```bash
-git pull
-agy plugin uninstall agy-roles
-agy plugin install .
-```
-
-On Windows (if `agy plugin install` hits `Access is denied`, sync directly into the installed plugin folder):
-
-```powershell
-git pull
-Copy-Item -Recurse -Force .\scripts, .\skills, .\rules, .\assets, .\plugin.json, .\hooks.json, .\mcp_config.json "$env:USERPROFILE\.gemini\config\plugins\agy-roles\"
-agy plugin validate --strict "$env:USERPROFILE\.gemini\config\plugins\agy-roles"
-```
-
-> Restart `agy` after updating so hooks and the MCP server reload the new files.
 
 ## Usage (0 tokens)
 
