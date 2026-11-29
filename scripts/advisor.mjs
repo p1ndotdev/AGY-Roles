@@ -326,21 +326,29 @@ export async function runAdvisorHook(
       return {};
     }
 
-    const res = await runRole({
-      role: targetRole,
-      prompt: delta.brief,
-      mode: "research",
-      cwd,
-      timeoutSeconds: 28,
-      // Give read-only tool rounds only when the turn touched files/commands; pure Q&A reviews finish in 1 fast call.
-      maxToolRounds: delta.hadEdits ? 3 : 0,
-      configPath,
-      settingsPath,
-      baseUrl,
-      apiKey,
-      fetchImpl,
-      inheritOverride: { inheritRules: false, inheritSkills: false },
-    });
+    const lockPath = path.join(path.dirname(configPath), "advisor.running");
+    let res;
+    try {
+      fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+      fs.writeFileSync(lockPath, String(process.pid), "utf8");
+      res = await runRole({
+        role: targetRole,
+        prompt: delta.brief,
+        mode: "research",
+        cwd,
+        timeoutSeconds: 28,
+        // Give read-only tool rounds only when the turn touched files/commands; pure Q&A reviews finish in 1 fast call.
+        maxToolRounds: delta.hadEdits ? 3 : 0,
+        configPath,
+        settingsPath,
+        baseUrl,
+        apiKey,
+        fetchImpl,
+        inheritOverride: { inheritRules: false, inheritSkills: false },
+      });
+    } finally {
+      fs.rmSync(lockPath, { force: true });
+    }
 
     const parsed = parseAdvisorVerdict(res.response);
     const displayNote = parsed.note || (parsed.verdict === "ok" ? "OK — no issues spotted." : "");
