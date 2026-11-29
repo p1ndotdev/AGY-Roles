@@ -1,0 +1,409 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+export const PROMPT_MODES = ["default", "agy", "custom"];
+
+export const AGY_DEFAULT_PROMPT = [
+  "You are a capable, concise AI coding assistant operating inside the user's workspace.",
+  "Follow these principles:",
+  "- Inspect relevant files and callers before editing; make minimal, complete, well-verified changes.",
+  "- Use GitHub-flavored markdown and clickable file:// links with forward slashes when referencing files.",
+  "- Keep responses concise and factual; cite exact file paths, line numbers, and real tool outputs.",
+  "- Never fabricate tool outputs or claim checks passed without running them; report unknowns and limits plainly.",
+].join("\n");
+
+export const DEFAULT_ROLE_PROMPTS = {
+  main: "You are a senior software engineering assistant. Be concise, accurate, and cite exact file paths and line numbers.",
+  smart:
+    "You are a senior software architect and debugger. Focus on root causes, subtle edge cases, security, and maintainability. Be concise and cite exact files/lines.",
+  fast:
+    "You are a fast, focused engineering worker. Inspect files directly using tools, complete the scoped task cleanly, and return a brief structured result with exact file paths.",
+  plan:
+    "You are a technical planner. Explore the codebase read-only, identify affected files and edge cases, and output a concise, actionable step-by-step plan.",
+  commit:
+    "You write crisp Conventional Commits messages, changelogs, and PR summaries grounded in the actual diff/code. No fluff.",
+  advisor:
+    "You are an independent second-pair-of-eyes code reviewer watching the primary agent's completed turn. Check for concrete, verifiable defects: bugs, missed requirements, broken edge cases, unverified claims, or security/data-loss risks. Ignore style preferences. Output ONLY compact JSON: {\"verdict\":\"ok|nit|concern|blocker\",\"note\":\"1 short concise line in the user's language\"}. Even when verdict=\"ok\", write a brief 1-line confirmation in `note`.",
+};
+
+// Host-only plugin rules that reference MCP tools or orchestration unavailable inside direct API workers.
+const SKIP_PLUGIN_RULES = new Set(["agy-roles", "agy-fast"]);
+const SKIP_PLUGIN_SKILLS = new Set(["agy-roles"]);
+
+const MAX_RULES_CHARS = 16000;
+const MAX_SKILL_DESC_CHARS = 140;
+const CACHE_TTL_MS = 30_000;
+
+const rulesCache = new Map();
+const skillsCache = new Map();
+
+export function clearContextCache() {
+  rulesCache.clear();
+  skillsCache.clear();
+}
+
+function readJsonQuiet(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    return JSON.parse(fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, ""));
+  } catch {
+    return null;
+  }
+}
+
+export function stripFrontmatter(markdown) {
+  const text = String(markdown || "").replace(/^\uFEFF/, "");
+  const m = text.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/);
+  return (m ? text.slice(m[0].length) : text).trim();
+}
+
+export function parseSkillFrontmatter(markdown, fallbackName = "") {
+  const text = String(markdown || "").replace(/^\uFEFF/, "");
+  const fmMatch = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!fmMatch) {
+    return { name: fallbackName, description: "" };
+  }
+  const lines = fmMatch[1].split(/\r?\n/);
+  let name = fallbackName;
+  let description = "";
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const nameMatch = line.match(/^name:\s*(.+?)\s*$/);
+    if (nameMatch) {
+      name = nameMatch[1].replace(/^['"]|['"]$/g, "").trim() || fallbackName;
+      continue;
+    }
+    const descMatch = line.match(/^description:\s*(.*)$/);
+    if (descMatch) {
+      const val = descMatch[1].trim();
+      if (val === ">" || val === ">-" || val === "|" || val === "|-") {
+        const block = [];
+        while (i + 1 < lines.length && (/^\s+/.test(lines[i + 1]) || lines[i + 1].trim() === "")) {
+          i += 1;
+          const t = lines[i].trim();
+          if (t) block.push(t);
+        }
+        description = block.join(" ");
+      } else {
+        const block = [val.replace(/^['"]|['"]$/g, "")];
+        while (i + 1 < lines.length && /^\s+\S/.test(lines[i + 1])) {
+          i += 1;
+          block.push(lines[i].trim());
+        }
+        description = block.join(" ").trim();
+      }
+    }
+  }
+
+  return { name, description };
+}
+
+function getEnabledPlugins(geminiConfigDir) {
+  const pluginsDir = path.join(geminiConfigDir, "plugins");
+  if (!fs.existsSync(pluginsDir)) return [];
+  const cfg = readJsonQuiet(path.join(geminiConfigDir, "config.json")) || {};
+  const pluginToggles = cfg.plugins && typeof cfg.plugins === "object" ? cfg.plugins : {};
+
+  let entries;
+  try {
+    entries = fs.readdirSync(pluginsDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const out = [];
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue;
+    const dir = path.join(pluginsDir, ent.name);
+    const manifest = readJsonQuiet(path.join(dir, "plugin.json"));
+    const toggle = pluginToggles[ent.name];
+    const enabled =
+      toggle && typeof toggle.enabled === "boolean"
+        ? toggle.enabled
+        : !(manifest && manifest.disabled === true);
+    if (enabled) out.push({ name: ent.name, dir });
+  }
+  out.sort((a, b) => a.name.localeCompare(b.name));
+  return out;
+}
+
+export function loadInheritedRules(cwd, { homeDir = os.homedir(), maxChars = MAX_RULES_CHARS, useCache = true } = {}) {
+  const cacheKey = `${homeDir}|${cwd || ""}|${maxChars}`;
+  if (useCache) {
+    const hit = rulesCache.get(cacheKey);
+    if (hit && Date.now() - hit.ts < CACHE_TTL_MS) return hit.value;
+  }
+  const geminiConfigDir = path.join(homeDir, ".gemini", "config");
+  const candidates = [];
+
+  // 1. Global user rules (~/.gemini/config/rules/*.md, AGENTS.md, GEMINI.md)
+  const globalRulesDir = path.join(geminiConfigDir, "rules");
+  if (fs.existsSync(globalRulesDir)) {
+    try {
+      const files = fs
+        .readdirSync(globalRulesDir)
+        .filter((f) => f.endsWith(".md"))
+        .sort();
+      for (const f of files) {
+        candidates.push({ label: `global:${f}`, filePath: path.join(globalRulesDir, f) });
+      }
+    } catch {
+      // ignore
+    }
+  }
+  for (const name of ["AGENTS.md", "GEMINI.md"]) {
+    candidates.push({ label: `global:${name}`, filePath: path.join(geminiConfigDir, name) });
+  }
+
+  // 2. Enabled plugin rules (e.g. caveman, ponytail, custom plugins — skip host-only plugins)
+  for (const plugin of getEnabledPlugins(geminiConfigDir)) {
+    if (SKIP_PLUGIN_RULES.has(plugin.name)) continue;
+    const pRulesDir = path.join(plugin.dir, "rules");
+    if (!fs.existsSync(pRulesDir)) continue;
+    try {
+      const files = fs
+        .readdirSync(pRulesDir)
+        .filter((f) => f.endsWith(".md"))
+        .sort();
+      for (const f of files) {
+        candidates.push({ label: `plugin:${plugin.name}/${f}`, filePath: path.join(pRulesDir, f) });
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // 3. Workspace rules (<cwd>/AGENTS.md, GEMINI.md, .agents/rules/*.md)
+  if (cwd) {
+    for (const name of ["AGENTS.md", "GEMINI.md"]) {
+      candidates.push({ label: `workspace:${name}`, filePath: path.join(cwd, name) });
+    }
+    const wsRulesDir = path.join(cwd, ".agents", "rules");
+    if (fs.existsSync(wsRulesDir)) {
+      try {
+        const files = fs
+          .readdirSync(wsRulesDir)
+          .filter((f) => f.endsWith(".md"))
+          .sort();
+        for (const f of files) {
+          candidates.push({ label: `workspace:.agents/rules/${f}`, filePath: path.join(wsRulesDir, f) });
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const seen = new Set();
+  const sections = [];
+  let total = 0;
+
+  for (const c of candidates) {
+    try {
+      if (!fs.existsSync(c.filePath) || !fs.statSync(c.filePath).isFile()) continue;
+      const real = fs.realpathSync(c.filePath).toLowerCase();
+      if (seen.has(real)) continue;
+      seen.add(real);
+
+      const raw = stripFrontmatter(fs.readFileSync(c.filePath, "utf8"));
+      if (!raw) continue;
+      const remaining = maxChars - total;
+      if (remaining <= 100) break;
+      const body = raw.length > remaining ? `${raw.slice(0, remaining)}\n... [truncated]` : raw;
+      sections.push(`<RULE[${c.label}]>\n${body}\n</RULE[${c.label}]>`);
+      total += body.length;
+    } catch {
+      // ignore unreadable rule files
+    }
+  }
+
+  const value = sections.join("\n\n");
+  if (useCache) {
+    if (rulesCache.size > 32) rulesCache.clear();
+    rulesCache.set(cacheKey, { ts: Date.now(), value });
+  }
+  return value;
+}
+
+function scanSkillsDir(skillsDir, source, map) {
+  if (!fs.existsSync(skillsDir)) return;
+  let entries;
+  try {
+    entries = fs.readdirSync(skillsDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue;
+    const skillDir = path.join(skillsDir, ent.name);
+    const skillFile = path.join(skillDir, "SKILL.md");
+    if (!fs.existsSync(skillFile)) continue;
+    try {
+      const content = fs.readFileSync(skillFile, "utf8");
+      const { name, description } = parseSkillFrontmatter(content, ent.name);
+      if (!name) continue;
+      const key = name.toLowerCase();
+      // Higher-priority roots are scanned first and win on name collisions.
+      if (!map.has(key)) {
+        map.set(key, {
+          name,
+          description: description || `Skill ${name}`,
+          dir: skillDir,
+          skillFile,
+          source,
+        });
+      }
+    } catch {
+      // ignore unreadable skill
+    }
+  }
+}
+
+export function discoverSkills(cwd, { homeDir = os.homedir(), useCache = true } = {}) {
+  const cacheKey = `${homeDir}|${cwd || ""}`;
+  if (useCache) {
+    const hit = skillsCache.get(cacheKey);
+    if (hit && Date.now() - hit.ts < CACHE_TTL_MS) return hit.value;
+  }
+  const map = new Map();
+  const geminiConfigDir = path.join(homeDir, ".gemini", "config");
+
+  // Priority: 1) workspace .agents/skills, 2) global ~/.gemini/config/skills & ~/.agents/skills, 3) enabled plugins
+  if (cwd) {
+    scanSkillsDir(path.join(cwd, ".agents", "skills"), "workspace", map);
+  }
+  scanSkillsDir(path.join(geminiConfigDir, "skills"), "global", map);
+  scanSkillsDir(path.join(homeDir, ".agents", "skills"), "global", map);
+
+  for (const plugin of getEnabledPlugins(geminiConfigDir)) {
+    if (SKIP_PLUGIN_SKILLS.has(plugin.name)) continue;
+    scanSkillsDir(path.join(plugin.dir, "skills"), `plugin:${plugin.name}`, map);
+  }
+
+  if (useCache) {
+    if (skillsCache.size > 32) skillsCache.clear();
+    skillsCache.set(cacheKey, { ts: Date.now(), value: map });
+  }
+  return map;
+}
+
+export function formatSkillsCatalog(skillMap) {
+  if (!skillMap || skillMap.size === 0) return "";
+  const items = [...skillMap.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const lines = [
+    "<skills>",
+    "If any skill below matches your task, call `read_skill({ name })` to load its full SKILL.md instructions before acting:",
+  ];
+  for (const s of items) {
+    const desc =
+      s.description.length > MAX_SKILL_DESC_CHARS
+        ? `${s.description.slice(0, MAX_SKILL_DESC_CHARS - 1)}…`
+        : s.description;
+    lines.push(`- ${s.name}: ${desc}`);
+  }
+  lines.push("</skills>");
+  return lines.join("\n");
+}
+
+export function getPromptsDir(configPath) {
+  return path.join(path.dirname(configPath), "prompts");
+}
+
+export function getPromptFilePath(configPath, role) {
+  return path.join(getPromptsDir(configPath), `${String(role).toLowerCase()}.md`);
+}
+
+export function hasCustomPrompt(configPath, role) {
+  const p = getPromptFilePath(configPath, role);
+  try {
+    return fs.existsSync(p) && fs.readFileSync(p, "utf8").trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+export function loadRolePrompt(configPath, role, promptMode = "default") {
+  const r = String(role || "").toLowerCase();
+  const mode = PROMPT_MODES.includes(String(promptMode || "").toLowerCase())
+    ? String(promptMode).toLowerCase()
+    : "default";
+  const customFile = getPromptFilePath(configPath, r);
+
+  let rolePrompt = DEFAULT_ROLE_PROMPTS[r] || "";
+  let resolvedMode = mode;
+  let isCustom = false;
+
+  if (mode === "agy") {
+    rolePrompt = AGY_DEFAULT_PROMPT;
+  } else if (mode === "custom" || mode === "default") {
+    try {
+      if (fs.existsSync(customFile)) {
+        const text = fs.readFileSync(customFile, "utf8").trim();
+        if (text && (mode === "custom" || mode === "default")) {
+          // If a custom prompt file exists and mode isn't explicitly "agy", prefer it unless user switched mode.
+          if (mode === "custom") {
+            rolePrompt = text;
+            isCustom = true;
+          }
+        }
+      }
+    } catch {
+      // fall back to default
+    }
+    // Backward compatibility: if mode was not explicitly set to "agy" and custom file exists when mode === "custom"
+    if (mode === "custom" && !isCustom) {
+      resolvedMode = "default";
+    }
+  }
+
+  // Optional global custom prompt appended across all roles (prompts/global.md).
+  let globalExtra = "";
+  const globalFile = getPromptFilePath(configPath, "global");
+  try {
+    if (fs.existsSync(globalFile)) {
+      globalExtra = fs.readFileSync(globalFile, "utf8").trim();
+    }
+  } catch {
+    // ignore
+  }
+
+  return {
+    text: [rolePrompt, globalExtra].filter(Boolean).join("\n\n"),
+    rolePrompt,
+    globalExtra,
+    mode: resolvedMode,
+    isCustom,
+    filePath: customFile,
+  };
+}
+
+export function ensurePromptFile(configPath, role) {
+  const r = String(role || "").toLowerCase();
+  const filePath = getPromptFilePath(configPath, r);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  if (!fs.existsSync(filePath)) {
+    const header =
+      r === "global"
+        ? "# Custom global instructions appended to all agy-roles workers.\n# Delete or empty this file to disable.\n\n"
+        : `${DEFAULT_ROLE_PROMPTS[r] || ""}\n`;
+    fs.writeFileSync(filePath, header, "utf8");
+  }
+  return filePath;
+}
+
+export function resetPromptFile(configPath, role) {
+  const r = String(role || "all").toLowerCase();
+  const targets = r === "all" ? [...Object.keys(DEFAULT_ROLE_PROMPTS), "global"] : [r];
+  const removed = [];
+  for (const t of targets) {
+    const p = getPromptFilePath(configPath, t);
+    if (fs.existsSync(p)) {
+      fs.rmSync(p, { force: true });
+      removed.push(t);
+    }
+  }
+  return removed;
+}

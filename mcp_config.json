@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "roles": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/mcp-server.mjs"
+      ],
+      "tools": {
+        "run_role": {
+          "eager": true
+        }
+      }
+    }
+  }
+}
