@@ -203,6 +203,10 @@ function formatAdvisorBadge(status, compact = false) {
   return `${color}[ADVISOR:${modeLabel}]${RESET}`;
 }
 
+function visibleLength(str) {
+  return String(str || "").replace(/\x1b\[[0-9;]*m/g, "").length;
+}
+
 function renderStatusLine(payload, statePath = STATE_PATH, rolesDir = ROLES_DATA_DIR, homeDir = os.homedir()) {
   const state = readState(statePath);
   const convId = payload.conversation_id || payload.session_id || "";
@@ -224,6 +228,10 @@ function renderStatusLine(payload, statePath = STATE_PATH, rolesDir = ROLES_DATA
   let ctxText = `${bar} ${pctLabel}`;
   if (tokens && termWidth >= 65) ctxText += ` ${tokens}`;
 
+  const gap = termWidth - visibleLength(badges) - visibleLength(ctxText);
+  if (gap >= 2) {
+    return `${badges}${" ".repeat(gap)}${ctxText}`;
+  }
   return `${badges}${SEP}${ctxText}`;
 }
 
