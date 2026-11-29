@@ -13,6 +13,7 @@ Zero runtime dependencies (Node.js 20+).
 - **Live mid-session reload** via `PreInvocation` hook — role, thinking, prompt, delegation, and advisor changes take effect on the very next turn without restarting `agy` (only switching `main` mid-session uses `/model`).
 - **Rule & Skill inheritance** — workers inherit enabled global/plugin/workspace rules and can load any discovered skill on demand via the sandboxed `read_skill` tool.
 - **Independent Advisor** (`PostInvocation` hook) — reviews completed turns read-only, prints a concise `advisor (<verdict> · <model>): ...` line underneath, and triggers `force_continue` on `concern`/`blocker` findings with per-turn loop guard, dedup, and `advisor.log`.
+- **Bundled Status Line** ([scripts/statusline.js](scripts/statusline.js)) — displays live `[ADVISOR:OFF|EDITS|ALWAYS·OK|REVIEWING]`, auto-detected `[PONYTAIL:*]` and `[CAVEMAN]`/`[ULTRACAVE]`/`[MEGACAVE]` badges, and a color-coded context window progress bar (`████░░░░░░ 42% (420k/1M)`). Enable in one command with `/roles statusline on`.
 
 ## Install
 
@@ -39,6 +40,7 @@ agy plugin install .
 | `/roles set <role> <model>[:effort][,<fallback>...]` | Assign a role directly |
 | `/roles delegation <off\|balanced\|eager\|always>` | Set how proactively `main` delegates work (alias: `/roles mode`) |
 | `/roles advisor <off\|edits\|always>` | Toggle PostInvocation reviewer (`min <nit\|concern\|blocker>`, `log` for recent runs) |
+| `/roles statusline <on\|off>` | Enable/disable bundled status line (Ponytail, Caveman, Advisor & context bar) |
 | `/roles prompt [show\|mode\|edit\|reset] ...` | Switch `default`/`agy`/`custom` prompt mode or edit `$PLUGIN_DATA/prompts/<role\|global>.md` |
 | `/roles inherit <rules\|skills> <on\|off>` | Toggle inheriting global/plugin/workspace rules or skills |
 | `/roles reset [role\|all]` | Clear one or all roles |

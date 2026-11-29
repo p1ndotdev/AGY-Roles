@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
 import {
   ADVISOR_MODES,
   ADVISOR_SEVERITIES,
@@ -28,6 +29,9 @@ import {
 } from "./roles-core.mjs";
 import { readAdvisorLog, runAdvisorHook, runAdvisorStopHook } from "./advisor.mjs";
 import { openFileInEditor } from "./roles-tui.mjs";
+
+const require = createRequire(import.meta.url);
+const statuslineMod = require("./statusline.js");
 
 function getSeenSessionsPath(configPath = getConfigPath()) {
   return path.join(path.dirname(configPath), "seen-sessions.json");
@@ -163,6 +167,7 @@ function formatHelpMarkdown() {
     "- `/roles set <role> <model>[:effort][,<fallback>...]` — Set a role directly",
     "- `/roles delegation <off|balanced|eager|always>` — Set how often main delegates to other roles (alias: `/roles mode`)",
     "- `/roles advisor <off|edits|always>` — Enable/configure PostInvocation reviewer (`min <nit|concern|blocker>`, `log` shows recent runs)",
+    "- `/roles statusline <on|off>` — Configure `agy` status line with Ponytail, Caveman, Advisor & context window bar",
     "- `/roles prompt [show|mode|edit|reset] [role|global]` — View, switch mode, edit, or reset custom system prompts",
     "- `/roles inherit <rules|skills> <on|off>` — Toggle inheriting user/plugin rules or skills",
     "- `/roles reset [role|all]` — Clear one or all roles",
@@ -208,6 +213,14 @@ async function handlePreInvocation(payload) {
   const input = String(payload.lastUserInput || "").trim();
   const match = input.match(/^\/(?:agy-roles:)?roles(?:\s+([\s\S]+))?$/i);
   if (!match) {
+    // Track Ponytail/Caveman slash commands for the bundled statusline.
+    if (/(?:ponytail|caveman|ultracave|megacave|normal mode)/i.test(input)) {
+      try {
+        statuslineMod.runHook(JSON.stringify(payload));
+      } catch {
+        // ignore statusline tracking errors
+      }
+    }
     // Live-reload check: if roles.json changed since last turn in this conversation, inject the updated summary immediately.
     const convId = String(payload.conversationId || "").trim();
     const summary = formatSessionSummary(loadConfig());
@@ -384,6 +397,37 @@ async function handlePreInvocation(payload) {
       const cfg = setConfigOptions({ advisorMode: arg1 });
       const { currentModel } = getCustomModelMap();
       respondSystem(formatRolesMarkdown(cfg, currentModel));
+      return;
+    }
+
+    if (sub === "statusline") {
+      const action = (tokens[1] || "on").toLowerCase();
+      if (!["on", "off", "enable", "disable"].includes(action)) {
+        respondError("Usage: `/roles statusline <on|off>`");
+        return;
+      }
+      const settingsPath = getSettingsPath();
+      let settings = {};
+      if (fs.existsSync(settingsPath)) {
+        settings = JSON.parse(fs.readFileSync(settingsPath, "utf8").replace(/^\uFEFF/, ""));
+      }
+      if (action === "off" || action === "disable") {
+        delete settings.statusLine;
+        safeWriteFile(settingsPath, JSON.stringify(settings, null, 2) + "\n");
+        respondSystem(`Disabled custom \`statusLine\` in \`${settingsPath}\`. Restart \`agy\` to apply.`);
+        return;
+      }
+      const scriptPath = path.resolve(import.meta.dirname, "statusline.js").replace(/\\/g, "/");
+      const cmd = /\s/.test(scriptPath) ? `node "${scriptPath}"` : `node ${scriptPath}`;
+      settings.statusLine = {
+        type: "command",
+        command: cmd,
+        stack_with_default: true,
+      };
+      safeWriteFile(settingsPath, JSON.stringify(settings, null, 2) + "\n");
+      respondSystem(
+        `Configured \`statusLine\` in \`${settingsPath}\` → \`${cmd}\` (shows Ponytail, Caveman, Advisor & context window bar). Restart \`agy\` if status line was previously off.`
+      );
       return;
     }
 

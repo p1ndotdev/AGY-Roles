@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import {
   BUILTIN_VARIANTS,
   NATIVE_MODELS,
@@ -994,6 +995,71 @@ test("runRoleBatch runs tasks in parallel, isolates failures, and context cache 
     assert.equal(results[0].result.nativeRedirect, true);
     assert.equal(results[1].ok, false);
     assert.ok(results[1].error.includes("invoke_subagent"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("bundled statusline shows advisor, context bar, auto-detects ponytail/caveman, and /roles statusline on|off works", () => {
+  const require = createRequire(import.meta.url);
+  const statusline = require("../scripts/statusline.js");
+  const { dir, configPath, settingsPath } = makeTempEnv();
+  try {
+    const fakeHome = path.join(dir, "home");
+    const rolesDir = path.dirname(configPath);
+    const statePath = path.join(dir, "mode-state.json");
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({ version: 1, options: { advisorMode: "always" }, roles: {} })
+    );
+    fs.writeFileSync(
+      path.join(rolesDir, "advisor.log"),
+      JSON.stringify({ ts: "2026-11-29T00:00:00Z", verdict: "ok", note: "good" }) + "\n"
+    );
+
+    const payload = {
+      terminal_width: 120,
+      context_window: { used_percentage: 42, context_window_size: 1_000_000 },
+    };
+
+    // Clean machine without ponytail/caveman -> shows ADVISOR + context bar only.
+    const cleanOut = statusline.renderStatusLine(payload, statePath, rolesDir, fakeHome);
+    assert.ok(cleanOut.includes("[ADVISOR:ALWAYS·OK]"));
+    assert.ok(cleanOut.includes("42%"));
+    assert.ok(cleanOut.includes("(420k/1M)"));
+    assert.equal(cleanOut.includes("PONYTAIL"), false);
+    assert.equal(cleanOut.includes("CAVEMAN"), false);
+
+    // Machine with ponytail + caveman -> shows all three badges + context bar.
+    fs.mkdirSync(path.join(fakeHome, ".gemini", "config", "rules"), { recursive: true });
+    fs.writeFileSync(path.join(fakeHome, ".gemini", "config", "rules", "ponytail.md"), "rule\n");
+    fs.mkdirSync(path.join(fakeHome, ".gemini", "config", "plugins", "caveman"), { recursive: true });
+    const fullOut = statusline.renderStatusLine(payload, statePath, rolesDir, fakeHome);
+    assert.ok(fullOut.includes("[PONYTAIL:FULL]"));
+    assert.ok(fullOut.includes("[CAVEMAN]"));
+    assert.ok(fullOut.includes("[ADVISOR:ALWAYS·OK]"));
+
+    // Hook `/roles statusline on` & `off` updates settings.json at 0 tokens.
+    const env = { ...process.env, AGY_ROLES_CONFIG: configPath, AGY_SETTINGS_PATH: settingsPath };
+    const onRes = spawnSync(process.execPath, [path.join(ROOT, "scripts", "roles-hook.mjs"), "--pre-invocation"], {
+      input: JSON.stringify({ invocationNum: 0, lastUserInput: "/roles statusline on" }),
+      encoding: "utf8",
+      env,
+    });
+    assert.equal(onRes.status, 0, onRes.stderr);
+    const sOn = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+    assert.equal(sOn.statusLine.type, "command");
+    assert.ok(sOn.statusLine.command.includes("statusline.js"));
+
+    const offRes = spawnSync(process.execPath, [path.join(ROOT, "scripts", "roles-hook.mjs"), "--pre-invocation"], {
+      input: JSON.stringify({ invocationNum: 0, lastUserInput: "/roles statusline off" }),
+      encoding: "utf8",
+      env,
+    });
+    assert.equal(offRes.status, 0, offRes.stderr);
+    const sOff = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+    assert.equal(sOff.statusLine, undefined);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
