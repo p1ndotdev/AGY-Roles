@@ -846,6 +846,7 @@ test("advisor parses transcript delta, respects loop/mode/severity/dedup guards,
     assert.equal(delta.hadEdits, true);
     assert.equal(delta.userText, "Fix auth bug");
     assert.ok(delta.brief.includes("edit_file(auth.js)"));
+    assert.ok(delta.brief.includes("Use read-only tools"));
 
     assert.deepEqual(parseAdvisorVerdict('```json\n{"verdict":"concern","note":"Missing null check"}\n```'), {
       verdict: "concern",
@@ -902,8 +903,26 @@ test("advisor parses transcript delta, respects loop/mode/severity/dedup guards,
     assert.deepEqual(await runAdvisorStopHook({ ...basePayload, continuationActive: true }, commonOpts), {});
     assert.equal(fetchCalls, 0);
 
-    // 4) Non-edit turn under advisorMode="edits" -> skipped with 0 API calls.
+    // 4) Non-edit turn (including read-only run_command) under advisorMode="edits" -> skipped with 0 API calls.
     makeTranscript(false);
+    assert.deepEqual(await runAdvisorStopHook(basePayload, commonOpts), {});
+    assert.equal(fetchCalls, 0);
+
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        { type: "USER_INPUT", content: "<USER_REQUEST>\nCheck git status\n</USER_REQUEST>" },
+        { type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "git status" } }] },
+        { type: "PLANNER_RESPONSE", content: "Clean." },
+      ]
+        .map((l) => JSON.stringify(l))
+        .join("\n") + "\n",
+      "utf8"
+    );
+    const cmdDelta = extractLatestTurnDelta(transcriptPath);
+    assert.equal(cmdDelta.hadEdits, false);
+    assert.ok(cmdDelta.brief.includes("Do not call any tools"));
+    assert.equal(cmdDelta.brief.includes("Use read-only tools"), false);
     assert.deepEqual(await runAdvisorStopHook(basePayload, commonOpts), {});
     assert.equal(fetchCalls, 0);
 
@@ -1060,6 +1079,69 @@ test("bundled statusline shows advisor, context bar, auto-detects ponytail/cavem
     assert.equal(offRes.status, 0, offRes.stderr);
     const sOff = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
     assert.equal(sOff.statusLine, undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runRole sends toolConfig NONE on Gemini final wrap-up round to prevent UNEXPECTED_TOOL_CALL", async () => {
+  const { dir, configPath, settingsPath, workspaceDir } = makeTempEnv();
+  try {
+    await setRoleEntries(
+      { advisor: "gemini-4-hydrogen-high" },
+      { configPath, settingsPath, models: SAMPLE_MODELS }
+    );
+
+    const bodies = [];
+    const fakeFetch = async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      bodies.push(body);
+      if (bodies.length === 1) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    role: "model",
+                    parts: [{ functionCall: { id: "c1", name: "read_file", args: { path: "hello.txt" } } }],
+                  },
+                },
+              ],
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            candidates: [{ content: { role: "model", parts: [{ text: '{"verdict":"ok","note":"checked"}' }] } }],
+          }),
+      };
+    };
+
+    const res = await runRole({
+      role: "advisor",
+      prompt: "Review hello.txt",
+      mode: "research",
+      cwd: workspaceDir,
+      maxToolRounds: 1,
+      configPath,
+      settingsPath,
+      baseUrl: "https://example.invalid",
+      apiKey: "test-key",
+      fetchImpl: fakeFetch,
+    });
+
+    assert.equal(bodies.length, 2);
+    assert.ok(Array.isArray(bodies[0].tools) && bodies[0].tools.length > 0);
+    assert.equal(bodies[0].toolConfig, undefined);
+    assert.ok(Array.isArray(bodies[1].tools) && bodies[1].tools.length > 0);
+    assert.equal(bodies[1].toolConfig?.functionCallingConfig?.mode, "NONE");
+    assert.equal(res.response, '{"verdict":"ok","note":"checked"}');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

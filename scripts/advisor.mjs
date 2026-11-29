@@ -17,14 +17,13 @@ export const ADVISOR_MODES = ["off", "edits", "always"];
 export const ADVISOR_SEVERITIES = ["nit", "concern", "blocker"];
 
 const SEVERITY_RANK = { ok: 0, nit: 1, concern: 2, blocker: 3 };
+// shortcut: excludes run_command/run_checks so read-only shell checks don't trigger edits mode; shell-based file edits require advisorMode="always"
 const EDITING_TOOLS = new Set([
   "edit_file",
   "write_file",
   "replace_file_content",
   "multi_replace_file_content",
   "mcp_agy-fast_fast_apply_edits",
-  "run_command",
-  "mcp_agy-fast_fast_run_checks",
 ]);
 
 function stripUserRequestTags(text) {
@@ -67,8 +66,11 @@ function summarizeToolCall(tc) {
 function isMutatingToolCall(tc) {
   const name = String(tc?.name || "");
   if (EDITING_TOOLS.has(name)) return true;
-  if (name === "mcp_agy-roles_roles_run_role" && String(tc?.args?.mode || "").toLowerCase() === "edit") {
-    return true;
+  if (name === "mcp_agy-roles_roles_run_role") {
+    if (String(tc?.args?.mode || "").toLowerCase() === "edit") return true;
+    if (Array.isArray(tc?.args?.tasks) && tc.args.tasks.some((t) => String(t?.mode || "").toLowerCase() === "edit")) {
+      return true;
+    }
   }
   return false;
 }
@@ -157,9 +159,12 @@ export function extractLatestTurnDelta(transcriptPath, { maxChars = 7500 } = {})
   }
 
   const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}... [truncated]` : s);
+  const toolGuidance = hadEdits
+    ? 'Use read-only tools only if needed to verify a concrete suspicion.'
+    : 'Do not call any tools; review directly from the summary below.';
   const briefParts = [
     'Review the primary agent\'s latest completed turn and return ONLY JSON: {"verdict":"ok|nit|concern|blocker","note":"1 concise line in the same language as the user"}.',
-    'Even when verdict="ok", put a brief 1-line check summary in "note". Use read-only tools only if needed to verify a concrete suspicion.',
+    `Even when verdict="ok", put a brief 1-line check summary in "note". ${toolGuidance}`,
     "",
     `## User request\n${clip(userText, 1800)}`,
   ];

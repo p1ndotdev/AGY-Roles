@@ -962,8 +962,14 @@ async function runDirectAgentLoop({
       if (thinkingBudget > 0) {
         body.generationConfig = { thinkingConfig: { thinkingBudget } };
       }
-      if (tools && tools.length > 0 && round < maxToolRounds) {
-        body.tools = tools;
+      if (tools && tools.length > 0) {
+        if (round < maxToolRounds) {
+          body.tools = tools;
+        } else if (isGemini && round > 0) {
+          // Keep tool schemas for prior functionCall history while forbidding new calls (prevents UNEXPECTED_TOOL_CALL).
+          body.tools = tools;
+          body.toolConfig = { functionCallingConfig: { mode: "NONE" } };
+        }
       }
 
       const res = await fetchImpl(endpoint, {
