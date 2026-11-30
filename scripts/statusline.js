@@ -250,7 +250,7 @@ function runHook(rawInput, statePath = STATE_PATH) {
   return "{}";
 }
 
-function readStdinWithTimeout(timeoutMs = 1200) {
+function readStdinWithTimeout(timeoutMs = 300) {
   return new Promise((resolve) => {
     if (process.stdin.isTTY) {
       resolve("");
@@ -264,9 +264,12 @@ function readStdinWithTimeout(timeoutMs = 1200) {
       clearTimeout(timer);
       process.stdin.removeAllListeners("data");
       process.stdin.removeAllListeners("end");
-      process.stdin.removeAllListeners("error");
       process.stdin.pause();
-      process.stdin.destroy();
+      try {
+        process.stdin.destroy();
+      } catch {
+        // ignore pipe teardown errors on Windows
+      }
       resolve(buf.trim());
     };
     const timer = setTimeout(finish, timeoutMs);
@@ -282,7 +285,12 @@ function readStdinWithTimeout(timeoutMs = 1200) {
 }
 
 async function main() {
-  const timeoutMs = Number(process.env.AGY_STATUSLINE_STDIN_TIMEOUT_MS) || 1200;
+  // Never exit non-zero on EPIPE / closed pipes if agy cancels a superseded statusline refresh.
+  process.stdout.on("error", () => {});
+  process.stdin.on("error", () => {});
+  process.on("uncaughtException", () => process.exit(0));
+
+  const timeoutMs = Number(process.env.AGY_STATUSLINE_STDIN_TIMEOUT_MS) || 300;
   const raw = await readStdinWithTimeout(timeoutMs);
 
   if (process.argv.includes("--hook")) {
